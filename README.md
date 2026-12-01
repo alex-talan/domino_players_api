@@ -50,6 +50,13 @@ $env:TEAM1_STRATEGY = "StrategyB"
 docker compose --profile four-players up --build
 ```
 
+In WSL or Linux:
+```bash
+export TEAM0_STRATEGY="StrategyA"
+export TEAM1_STRATEGY="StrategyB"
+docker compose --profile four-players up --build
+```
+
 Use `StrategyA`/`Greedy` or `StrategyB`/`Random` for either variable. Defaults are StrategyA for Team0 and StrategyB for Team1. Compose also reads these variables from a local `.env` file.
 
 | Service | Player ID | Team | Host address | Strategy setting |
