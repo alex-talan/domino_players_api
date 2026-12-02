@@ -10,6 +10,8 @@ public sealed class TestWebApplicationFactory : WebApplicationFactory<Program>
 
     public string PlayerId { get; set; } = "p0";
 
+    public bool StrictSeat { get; set; }
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("IntegrationTesting");
@@ -19,7 +21,8 @@ public sealed class TestWebApplicationFactory : WebApplicationFactory<Program>
             {
                 ["Player:Name"] = "IntegrationPlayer",
                 ["Player:Id"] = PlayerId,
-                ["Player:Strategy"] = Strategy
+                ["Player:Strategy"] = Strategy,
+                ["Player:StrictSeat"] = StrictSeat ? "true" : "false"
             });
         });
     }

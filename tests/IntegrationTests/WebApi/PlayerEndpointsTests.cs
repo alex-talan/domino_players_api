@@ -220,6 +220,119 @@ public sealed class PlayerEndpointsTests(TestWebApplicationFactory factory) : IC
         response.Content.Headers.ContentType?.MediaType.Should().Be("application/problem+json");
     }
 
+    private const string GameId = "f47ac10b-58cc-4372-a567-0e02b2c3d479";
+
+    [Fact]
+    public async Task MasterShapedPayloads_ShouldBeAcceptedAndForwardTheGameId()
+    {
+        // Exact field set sent by master_api PlayerHttpClient (domino-master.md, Step 5).
+        CapturingPlayerRecorder recorder = new();
+        using Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactory<Program> masterFactory = factory.WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => services.AddSingleton<IPlayerResultRecorder>(recorder)));
+        HttpClient client = masterFactory.CreateClient();
+        string play = $$"""
+            {"game_id":"{{GameId}}","turn":3,"table":[27,26],"head":6,"tail":5,"p0":[27],"p1":[26],"p2":[],"p3":[],
+             "to_play":"p2","your_tiles":[25,8,1,16,22,6,12]}
+            """;
+        string end = $$"""{"win":false,"your_tiles":[0,14,19],"game_id":"{{GameId}}","turn":25}""";
+
+        using StringContent playContent = new(play, Encoding.UTF8, "application/json");
+        using StringContent endContent = new(end, Encoding.UTF8, "application/json");
+        HttpResponseMessage playResponse = await client.PostAsync("/play", playContent);
+        HttpResponseMessage endResponse = await client.PostAsync("/end", endContent);
+
+        playResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        endResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        recorder.TurnNumbers.Should().Equal(3);
+        recorder.GameIds.Should().Equal(Guid.Parse(GameId), Guid.Parse(GameId));
+    }
+
+    [Theory]
+    [InlineData("/play", "{\"game_id\":\"not-a-guid\",\"table\":[],\"head\":null,\"tail\":null,\"p0\":[],\"p1\":[],\"p2\":[],\"p3\":[],\"to_play\":\"p0\",\"your_tiles\":[27]}")]
+    [InlineData("/end", "{\"win\":true,\"game_id\":\"not-a-guid\"}")]
+    [InlineData("/end", "{\"win\":true,\"turn\":0}")]
+    public async Task InvalidDiagnosticFields_ShouldReturnBadRequest(string path, string json)
+    {
+        HttpClient client = factory.CreateClient();
+        using StringContent content = new(json, Encoding.UTF8, "application/json");
+
+        HttpResponseMessage response = await client.PostAsync(path, content);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+    }
+
+    [Fact]
+    public async Task End_ShouldAcceptAndForwardMasterOutcomeDetails()
+    {
+        CapturingPlayerRecorder recorder = new();
+        using Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactory<Program> detailsFactory = factory.WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => services.AddSingleton<IPlayerResultRecorder>(recorder)));
+        HttpClient client = detailsFactory.CreateClient();
+        using StringContent full = new(
+            $$"""{"win":true,"your_tiles":[],"game_id":"{{GameId}}","turn":9,"player":"p3","reason":"domino","winning_team":"Team1"}""",
+            Encoding.UTF8, "application/json");
+        using StringContent noWinner = new("""{"win":false,"reason":"no_contest","winning_team":null}""", Encoding.UTF8, "application/json");
+
+        (await client.PostAsync("/end", full)).StatusCode.Should().Be(HttpStatusCode.OK);
+        (await client.PostAsync("/end", noWinner)).StatusCode.Should().Be(HttpStatusCode.OK);
+
+        recorder.EndDetails[0].Should().Be(new GameEndDetails(Guid.Parse(GameId), "p3", "domino", "Team1"));
+        recorder.EndDetails[1].Should().Be(new GameEndDetails(null, null, "no_contest", null));
+    }
+
+    [Theory]
+    [InlineData("{\"win\":true,\"player\":\"p4\"}")]
+    [InlineData("{\"win\":true,\"player\":\"P0\"}")]
+    [InlineData("{\"win\":true,\"reason\":\"timeout\"}")]
+    [InlineData("{\"win\":true,\"winning_team\":\"Team2\"}")]
+    [InlineData("{\"win\":true,\"winning_team\":1}")]
+    public async Task End_ShouldRejectInvalidOutcomeDetails(string json)
+    {
+        HttpClient client = factory.CreateClient();
+        using StringContent content = new(json, Encoding.UTF8, "application/json");
+
+        HttpResponseMessage response = await client.PostAsync("/end", content);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+    }
+
+    [Theory]
+    [InlineData(false, HttpStatusCode.OK)]
+    [InlineData(true, HttpStatusCode.BadRequest)]
+    public async Task Play_ShouldWarnOnSeatMismatchAndRejectOnlyInStrictMode(bool strict, HttpStatusCode expected)
+    {
+        CapturingPlayerRecorder recorder = new();
+        using TestWebApplicationFactory seatFactory = new() { PlayerId = "p0", StrictSeat = strict };
+        using Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactory<Program> recordingFactory = seatFactory.WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => services.AddSingleton<IPlayerResultRecorder>(recorder)));
+        HttpClient client = recordingFactory.CreateClient();
+
+        HttpResponseMessage response = await client.PostAsJsonAsync("/play",
+            CreatePlayRequest([27], 6, 6, [26, 3], p0: [27], toPlay: "p1"));
+
+        response.StatusCode.Should().Be(expected);
+        recorder.SeatMismatches.Should().Equal(("p0", "p1", strict));
+        if (strict)
+        {
+            response.Content.Headers.ContentType?.MediaType.Should().Be("application/problem+json");
+        }
+    }
+
+    [Theory]
+    [InlineData("SuitControl")]
+    [InlineData("blocking")]
+    [InlineData("PARTNER")]
+    public async Task Play_ShouldUseConfiguredHeuristicStrategies(string strategy)
+    {
+        using TestWebApplicationFactory heuristicFactory = new() { Strategy = strategy };
+        HttpClient client = heuristicFactory.CreateClient();
+
+        HttpResponseMessage response = await client.PostAsJsonAsync("/play", CreatePlayRequest([27], 6, 6, [26, 3], p0: [27], toPlay: "p0"));
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await response.Content.ReadFromJsonAsync<PlayResponse>()).Should().Be(new PlayResponse(26, "head"));
+    }
+
     public static IEnumerable<object[]> InvalidPlayRequests()
     {
         yield return [CreatePlayRequest([], null, null, [22])];
@@ -265,11 +378,29 @@ public sealed class PlayerEndpointsTests(TestWebApplicationFactory factory) : IC
     {
         public List<int?> TurnNumbers { get; } = [];
 
+        public List<Guid?> GameIds { get; } = [];
+
         public List<(bool Win, IReadOnlyList<int>? Tiles)> Results { get; } = [];
 
-        public void RecordMove(TurnState turn, TileMove move, int? turnNumber = null) => TurnNumbers.Add(turnNumber);
+        public void RecordMove(TurnState turn, TileMove move, int? turnNumber = null, Guid? gameId = null)
+        {
+            TurnNumbers.Add(turnNumber);
+            GameIds.Add(gameId);
+        }
 
-        public void Record(bool win, IReadOnlyList<int>? finalTiles = null) => Results.Add((win, finalTiles));
+        public List<GameEndDetails?> EndDetails { get; } = [];
+
+        public List<(string Configured, string Requested, bool Rejected)> SeatMismatches { get; } = [];
+
+        public void Record(bool win, IReadOnlyList<int>? finalTiles = null, GameEndDetails? details = null)
+        {
+            Results.Add((win, finalTiles));
+            GameIds.Add(details?.GameId);
+            EndDetails.Add(details);
+        }
+
+        public void RecordSeatMismatch(string configuredSeat, string requestedSeat, bool rejected) =>
+            SeatMismatches.Add((configuredSeat, requestedSeat, rejected));
     }
 
     private sealed record PlayResponse(int Tile, string Position);

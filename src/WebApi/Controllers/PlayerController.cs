@@ -13,7 +13,7 @@ public sealed class PlayerController(PlayerApplicationService playerApplicationS
     [ProducesResponseType<ValidationProblemDetails>(StatusCodes.Status400BadRequest)]
     public ActionResult<PlayTurnHttpResponse> Play(PlayTurnHttpRequest request)
     {
-        Domain.Domino.TileMove move = playerApplicationService.SelectMove(request.ToTurnState(), request.Turn);
+        Domain.Domino.TileMove move = playerApplicationService.SelectMove(request.ToTurnState(), request.Turn, request.GameId);
         return Ok(new PlayTurnHttpResponse(move.Tile, move.Position));
     }
 
@@ -22,7 +22,7 @@ public sealed class PlayerController(PlayerApplicationService playerApplicationS
     [ProducesResponseType<ValidationProblemDetails>(StatusCodes.Status400BadRequest)]
     public IActionResult End(EndGameHttpRequest request)
     {
-        playerApplicationService.RecordResult(request.Win!.Value, request.YourTiles);
+        playerApplicationService.RecordResult(request.Win!.Value, request.YourTiles, request.ToDetails());
         return Ok();
     }
 }

@@ -117,6 +117,73 @@ public sealed class PlayerLoggingTests
             $"[TestPlayer] [{playerId}/{teamId}] Winning team: {winningTeamId}. My team {outcome}.");
     }
 
+    [Fact]
+    public void Recorder_ShouldAppendTheMastersGameIdWhenSupplied()
+    {
+        CapturingLogger logger = new();
+        LoggingPlayerResultRecorder recorder = new(logger, Options.Create(new PlayerOptions { Name = "Player1" }));
+        Guid gameId = Guid.Parse("f47ac10b-58cc-4372-a567-0e02b2c3d479");
+
+        recorder.RecordMove(new TurnState([22, 4, 2], 4, 2, [14, 19]), new TileMove(19, "head"), 7, gameId);
+        recorder.Record(true, [], new GameEndDetails(gameId));
+
+        logger.Messages[0].Should().Be(
+            "[Player1] [p0/Team0] TURN:7 - TABLE:[22, 4, 2] - My Tiles:[14, 19] - My Move:(19, head) | game_id:f47ac10b-58cc-4372-a567-0e02b2c3d479");
+        logger.Messages[1].Should().Be(
+            "[Player1] [p0/Team0] Winning team: Team0. My team wins. | game_id:f47ac10b-58cc-4372-a567-0e02b2c3d479");
+    }
+
+    [Fact]
+    public void Recorder_ShouldAppendMasterOutcomeDetailsBeforeTheGameId()
+    {
+        CapturingLogger logger = new();
+        LoggingPlayerResultRecorder recorder = new(logger, Options.Create(new PlayerOptions { Name = "Player3", Id = "p2" }));
+        Guid gameId = Guid.Parse("f47ac10b-58cc-4372-a567-0e02b2c3d479");
+
+        recorder.Record(false, [3], new GameEndDetails(gameId, "p2", "blocked", "Team1"));
+        recorder.Record(true, [], new GameEndDetails(Reason: "forfeit"));
+
+        logger.Messages[0].Should().Be(
+            "[Player3] [p2/Team0] Winning team: Team1. My team loses. | player:p2 reason:blocked winning_team:Team1 | game_id:f47ac10b-58cc-4372-a567-0e02b2c3d479");
+        logger.Messages[2].Should().Be(
+            "[Player3] [p2/Team0] Winning team: Team0. My team wins. | player:unavailable reason:forfeit winning_team:unavailable");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SelectMove_ShouldRecordSeatMismatchAndRejectOnlyInStrictMode(bool strict)
+    {
+        IPlayerResultRecorder recorder = Substitute.For<IPlayerResultRecorder>();
+        PlayerApplicationService service = new(new GreedyTileSelectionStrategy(), recorder, new PlayerSeatPolicy("p0", strict));
+        TurnState turn = new([27], 6, 6, [26], "p1", [[27], [], [], []]);
+
+        Func<TileMove> action = () => service.SelectMove(turn);
+
+        if (strict)
+        {
+            action.Should().Throw<SeatMismatchException>().Which.Should().BeAssignableTo<ArgumentException>();
+            recorder.DidNotReceiveWithAnyArgs().RecordMove(default!, default!);
+        }
+        else
+        {
+            action().Should().Be(new TileMove(26, "head"));
+        }
+
+        recorder.Received(1).RecordSeatMismatch("p0", "p1", strict);
+    }
+
+    [Fact]
+    public void SelectMove_ShouldNotReportMatchingSeat()
+    {
+        IPlayerResultRecorder recorder = Substitute.For<IPlayerResultRecorder>();
+        PlayerApplicationService service = new(new GreedyTileSelectionStrategy(), recorder, new PlayerSeatPolicy("p1", Strict: true));
+
+        service.SelectMove(new TurnState([27], 6, 6, [26], "p1", [[27], [], [], []]));
+
+        recorder.DidNotReceiveWithAnyArgs().RecordSeatMismatch(default!, default!, default);
+    }
+
     private sealed class CapturingLogger : ILogger<LoggingPlayerResultRecorder>
     {
         public List<string> Messages { get; } = [];

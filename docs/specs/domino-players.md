@@ -158,6 +158,8 @@ Never pass if a valid tile exists: the Master treats an unjustified pass as chea
 
 - All core fields are required. `table` and `your_tiles` must be arrays.
 - Optional `turn` is a positive integer (1 through 2147483647) assigned by the Master, starting at 1 for each game and incremented for every turn, including passes. Omitted or null values are accepted for backward compatibility. Invalid values return HTTP 400.
+- Optional `game_id` is the Master's game identifier (a UUID string). It is diagnostic metadata only: include it in move logs, never use it for move selection. Omitted or null values are accepted; a value that is not a UUID returns HTTP 400.
+- Unknown request fields are ignored. The Master only sends fields listed in its specification (`domino-master.md`, Step 5).
 - Tile identifiers must be integers from 0 to 27. `table` and `your_tiles` must each contain no duplicates and must not overlap.
 - `your_tiles` must contain one to seven identifiers for a playable turn. The Master should end the game immediately after a player plays its last tile, rather than request another turn with an empty hand.
 - For an empty table, `head` and `tail` must both be null. Otherwise both must be integers from 0 to 6.
@@ -196,6 +198,18 @@ The Player does not calculate winners. The Master may also send an optional `you
 
 The final hand must contain zero to seven unique integer identifiers from 0 to 27. An empty array represents an empty final hand, including a win by playing the last tile. A blocked-game winner may have a nonempty final hand. Invalid final hands return HTTP 400. Omitted or null `your_tiles` is accepted for backward compatibility.
 
+The `/end` request may also contain the optional diagnostic fields `game_id` (UUID string) and `turn` (positive integer, the last requested turn), with the same validation as in `/play`. Include `game_id` in result logs when present.
+
+The Master may also send three optional diagnostic fields describing the outcome. They never change the recorded `win` value:
+
+| Field | Values | Meaning |
+|---|---|---|
+| `player` | `p0`–`p3` | The seat the notification is addressed to. |
+| `reason` | `domino`, `blocked`, `forfeit`, `no_contest` | Why the game ended: a player emptied their hand, the table was blocked, `p0` failed the opening, or no eligible winner exists. |
+| `winning_team` | `Team0`, `Team1`, or null | The winning team; null when no team won. |
+
+Any other value returns HTTP 400; omitted or null values are accepted. When at least one of them is present, the first result log line ends with ` | player:<p> reason:<r> winning_team:<t>` (missing values printed as `unavailable`, before the optional ` | game_id:<uuid>` suffix); without them the message is unchanged.
+
 Each player logs its configured name, player ID, team ID, winning team, and `Final Tiles:[...]` from the supplied final hand. For example: `[Player3] [p2/Team0] Winning team: Team0. My team wins.` A false result for the same seat logs `Winning team: Team1. My team loses.` When the hand is omitted or null, it logs `Final Tiles: unavailable`. The Player must not estimate the final hand from a proposed move, since only the Master knows whether the move was accepted.
 
 ## 6. State and lifecycle
@@ -207,6 +221,8 @@ Restarting the Player does not require redistributing tiles because the next tur
 No session identifier exists in this contract. A retained end result is diagnostic only and must not prevent future `/play` requests: those requests may belong to a new game. Correlating retained results across concurrent games is outside this version's scope.
 
 If a player makes an invalid move or times out, the Master disqualifies it and stops requesting turns from it. The Player must perform selection promptly and avoid external service calls in the move-selection path. No numerical timeout is specified; the Master owns its timeout policy.
+
+If `p0` is disqualified before playing the opening tile, the Master ends the game immediately as a forfeit: Team1 wins and no other player is asked to play. Players never receive an empty-table request for `p1`–`p3`.
 
 
 ---
@@ -262,6 +278,7 @@ The application configuration must allow at least the following information to b
 - the **player strategy name**;
 - the **Player API server address / listening URL**;
 - the **player display name** and **seat ID** (`Player:Name` and `Player:Id`). IDs must be `p0` through `p3`; invalid configuration fails startup. The default ID is `p0`. Configure each instance to match the Master's seat assignment so end-result logs identify the correct team.
+- the **seat check mode** (`Player:StrictSeat`, Boolean, default `false`). When a `/play` request's `to_play` differs from `Player:Id`, the player logs a warning naming both seats and still answers. When `StrictSeat` is `true`, such a request is rejected with HTTP 400 ProblemDetails instead. Strict mode does not affect `/end`.
 
 For example, it must be possible to launch several instances of the same Player API code with different configurations:
 
@@ -321,6 +338,31 @@ This strategy is called **Random** strategy (because the order of tiles is alrea
 
 If no tile can be legally played, the strategy must return the corresponding "pass / no playable tile" result defined by the Player API contract.
 
+### Additional strategies
+
+Three further strategies mirror the scripted heuristics used to train the neural-network player (`domino_nn/agents`). They let the Master pit that player against the same opponents over HTTP. They are selected with the strategy names `SuitControl`, `Blocking` and `Partner` (case-insensitive). Unlike Greedy and Random, they read the public histories.
+
+All three share these rules:
+
+- The opening is unchanged: tile 27 at `head`. A pass is returned only when no tile is legal.
+- Candidate moves are every legal `(tile, position)` pair; a tile matching both ends yields two candidates. Each candidate's resulting ends are computed from the supplied `head`/`tail`: the matched end is replaced by the tile's other number.
+- If only one candidate exists it is returned. Otherwise the highest score wins; ties are broken by the first candidate in this order: all `head` candidates by ascending tile identifier, then all `tail` candidates by ascending tile identifier.
+- `pips` is the candidate tile's points; `matches` counts, over the remaining hand without the candidate tile, the tiles containing the resulting head plus the tiles containing the resulting tail (a tile containing both counts twice).
+- **Known-missing numbers ("voids")** of a seat are numbers that seat cannot hold, proven by its passes. They are derived from the request alone by an exact replay:
+  1. Tile 27 is always the first tile placed. Tiles to the left of tile 27 in `table` were played at `head` (the closer to 27, the earlier); tiles to its right were played at `tail` (the closer to 27, the earlier).
+  2. The non-null histories are interleaved lap by lap in `p0`, `p1`, `p2`, `p3` order; each active player contributes one entry per lap.
+  3. Replaying this timeline gives the exposed ends at every pass. A pass adds both exposed ends to that seat's voids.
+  4. Tiles on the table that appear in no history belong to disqualified players and were placed at an unknown time. Every consistent placement time is considered, and only numbers proven in every consistent replay are kept. If the request is inconsistent, no voids are deduced.
+- The **next seat** is the fixed seat after the current player (`(i+1) mod 4`), and the **partner** is the seat two places away, as in the training heuristics.
+
+| Strategy | Score |
+|---|---|
+| `SuitControl` | `20 × matches + pips` |
+| `Blocking` | `100 × [next seat is void in both resulting ends] + pips` |
+| `Partner` | `20 × matches − 80 × [partner is void in both resulting ends] + pips` |
+
+The scores are the training heuristics multiplied by ten, so they rank candidates identically. This replay is the only place where historical orientation is inferred from `table`. Legal moves still come only from the supplied `head` and `tail`.
+
 The purpose of having these two strategies is to allow several Player API instances to run from the same codebase while exhibiting different playing behavior.
 
 ---
@@ -342,7 +384,7 @@ Four local players: Team0 plus Player2/p1 and Player4/p3 (Team1)
 
 The Master API is external and is not included in this Compose project. The two-player launch is not a two-seat game; the Master must still configure Team1 using external Player APIs.
 
-`TEAM0_STRATEGY` selects the same strategy for both Team0 containers (default `StrategyA`). `TEAM1_STRATEGY` selects the same strategy for both Team1 containers (default `StrategyB`). Either accepts `StrategyA`/`Greedy` or `StrategyB`/`Random`, supplied through environment variables or a local `.env` file. Each container also receives its fixed `Player__Id`.
+`TEAM0_STRATEGY` selects the same strategy for both Team0 containers (default `StrategyA`). `TEAM1_STRATEGY` selects the same strategy for both Team1 containers (default `StrategyB`). Either accepts `StrategyA`/`Greedy`, `StrategyB`/`Random`, `SuitControl`, `Blocking` or `Partner`, supplied through environment variables or a local `.env` file. Each container also receives its fixed `Player__Id`.
 
 Start Team0:
 

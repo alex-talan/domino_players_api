@@ -10,6 +10,10 @@ public sealed class PlayTurnHttpRequest : IValidatableObject
     [Range(1, int.MaxValue)]
     public int? Turn { get; init; }
 
+    /// <summary>Optional diagnostic game identifier assigned by the Master; never used for move selection.</summary>
+    [JsonPropertyName("game_id")]
+    public Guid? GameId { get; init; }
+
     [JsonRequired]
     [JsonPropertyName("table")]
     [Required]
@@ -139,7 +143,7 @@ public sealed class PlayTurnHttpRequest : IValidatableObject
         }
     }
 
-    public TurnState ToTurnState() => new(Table!, Head, Tail, YourTiles!);
+    public TurnState ToTurnState() => new(Table!, Head, Tail, YourTiles!, ToPlay, [P0, P1, P2, P3]);
 
     private IEnumerable<(string Player, int[]? History)> GetHistories()
     {
